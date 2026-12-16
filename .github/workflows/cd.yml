@@ -1,0 +1,95 @@
+name: CD - Deploy Laravel App
+
+on:
+  workflow_run:
+    workflows: ['CI - Check Code & Tests']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target deployment environment'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - staging
+
+concurrency:
+  group: cd-${{ inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-before-manual-deploy:
+    name: Run CI Before Manual Deploy
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci.yml
+
+  deploy-vps:
+    name: Deploy to VPS (SSH)
+    runs-on: ubuntu-latest
+    needs: [verify-before-manual-deploy]
+    if: |
+      always() && (
+        (github.event_name == 'workflow_dispatch' && needs.verify-before-manual-deploy.result == 'success') ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && vars.DEPLOY_ENABLED == 'true')
+      )
+    environment: ${{ inputs.environment || 'production' }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Check required deployment secrets
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          missing=""
+          [ -z "$SSH_HOST" ] && missing="$missing SSH_HOST"
+          [ -z "$SSH_USER" ] && missing="$missing SSH_USER"
+          [ -z "$SSH_PRIVATE_KEY" ] && missing="$missing SSH_PRIVATE_KEY"
+          [ -z "$DEPLOY_PATH" ] && missing="$missing DEPLOY_PATH"
+
+          if [ -n "$missing" ]; then
+            echo "::error::Chưa cấu hình GitHub Secrets cho CD:$missing. Hãy xem hướng dẫn trong .github/CI_CD_GUIDE.md."
+            exit 1
+          fi
+
+      - name: Deploy Laravel application via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          script_stop: true
+          script: |
+            set -e
+            cd "${{ secrets.DEPLOY_PATH }}"
+
+            # Đưa ứng dụng về trạng thái bảo trì trong lúc cập nhật (nếu đã cài đặt sẵn)
+            php artisan down --retry=60 || true
+            trap 'php artisan up || true' EXIT
+
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+
+            composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+
+            if [ -f package-lock.json ]; then
+              npm ci --no-audit --no-fund
+            else
+              npm install --no-audit --no-fund
+            fi
+            npm run build
+
+            php artisan migrate --force
+            php artisan optimize:clear
+            php artisan optimize
+            php artisan queue:restart || true
