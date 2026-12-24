@@ -7,6 +7,14 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      target:
+        description: 'Deployment target'
+        required: true
+        default: 'render'
+        type: choice
+        options:
+          - render
+          - ssh-vps
       environment:
         description: 'Target deployment environment'
         required: true
@@ -15,9 +23,14 @@ on:
         options:
           - production
           - staging
+      branch:
+        description: 'Git branch to deploy (used for SSH VPS)'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
-  group: cd-${{ inputs.environment || 'production' }}
+  group: cd-${{ inputs.target || vars.DEPLOY_TARGET || 'render' }}-${{ inputs.environment || 'production' }}
   cancel-in-progress: false
 
 permissions:
@@ -29,19 +42,78 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/ci.yml
 
+  deploy-render:
+    name: Trigger Render Deploy Hook
+    runs-on: ubuntu-latest
+    needs: [verify-before-manual-deploy]
+    if: |
+      always() && (
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.target == 'render' &&
+          needs.verify-before-manual-deploy.result == 'success'
+        ) ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          vars.DEPLOY_ENABLED == 'true' &&
+          (vars.DEPLOY_TARGET == 'render' || vars.DEPLOY_TARGET == '')
+        )
+      )
+    environment: ${{ inputs.environment || 'production' }}
+    timeout-minutes: 5
+
+    steps:
+      - name: Trigger Render Deploy Hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::error::Chưa cấu hình GitHub Secret RENDER_DEPLOY_HOOK_URL. Xem hướng dẫn trong .github/CI_CD_GUIDE.md."
+            exit 1
+          fi
+
+          http_code=$(curl -sS -o /tmp/render_response.txt -w "%{http_code}" -X POST "$RENDER_DEPLOY_HOOK_URL")
+          echo "Render response HTTP $http_code"
+          cat /tmp/render_response.txt || true
+          echo ""
+
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            echo "::error::Trigger Render Deploy Hook thất bại (HTTP $http_code)."
+            exit 1
+          fi
+
+          echo "Đã kích hoạt deploy trên Render thành công. Kiểm tra tiến trình tại Render Dashboard."
+
   deploy-vps:
     name: Deploy to VPS (SSH)
     runs-on: ubuntu-latest
     needs: [verify-before-manual-deploy]
     if: |
       always() && (
-        (github.event_name == 'workflow_dispatch' && needs.verify-before-manual-deploy.result == 'success') ||
-        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && vars.DEPLOY_ENABLED == 'true')
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.target == 'ssh-vps' &&
+          needs.verify-before-manual-deploy.result == 'success'
+        ) ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          vars.DEPLOY_ENABLED == 'true' &&
+          vars.DEPLOY_TARGET == 'ssh-vps'
+        )
       )
     environment: ${{ inputs.environment || 'production' }}
     timeout-minutes: 15
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || (inputs.environment == 'staging' && 'staging' || 'main') }}
+
       - name: Check required deployment secrets
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
@@ -56,40 +128,88 @@ jobs:
           [ -z "$DEPLOY_PATH" ] && missing="$missing DEPLOY_PATH"
 
           if [ -n "$missing" ]; then
-            echo "::error::Chưa cấu hình GitHub Secrets cho CD:$missing. Hãy xem hướng dẫn trong .github/CI_CD_GUIDE.md."
+            echo "::error::Chưa cấu hình GitHub Secrets cho SSH VPS:$missing. Xem hướng dẫn trong .github/CI_CD_GUIDE.md."
             exit 1
           fi
 
-      - name: Deploy Laravel application via SSH
-        uses: appleboy/ssh-action@v1
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('package-lock.json', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
+
+      - name: Build frontend assets on runner (tránh OOM trên VPS nhỏ)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+
+      - name: Upload built assets to VPS
+        uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           port: ${{ secrets.SSH_PORT || 22 }}
+          source: 'public/build'
+          target: ${{ secrets.DEPLOY_PATH }}
+
+      - name: Deploy Laravel application via SSH
+        uses: appleboy/ssh-action@v1
+        env:
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_BRANCH: ${{ inputs.branch || (inputs.environment == 'staging' && 'staging' || 'main') }}
+          APP_HEALTHCHECK_URL: ${{ vars.APP_HEALTHCHECK_URL }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          envs: DEPLOY_PATH,DEPLOY_BRANCH,APP_HEALTHCHECK_URL
           script_stop: true
           script: |
-            set -e
-            cd "${{ secrets.DEPLOY_PATH }}"
+            set -euo pipefail
+            cd "$DEPLOY_PATH"
 
-            # Đưa ứng dụng về trạng thái bảo trì trong lúc cập nhật (nếu đã cài đặt sẵn)
+            if [ ! -f .env ]; then
+              echo "::error::Không tìm thấy file .env tại $DEPLOY_PATH."
+              exit 1
+            fi
+
+            PREV_SHA="$(git rev-parse HEAD || true)"
+            echo "Deploying branch: $DEPLOY_BRANCH (previous SHA: $PREV_SHA)"
+
+            # Đưa app về maintenance mode trước khi cập nhật.
+            # Không dùng trap EXIT để tránh tự bật lại site đang lỗi nửa chừng.
             php artisan down --retry=60 || true
-            trap 'php artisan up || true' EXIT
 
-            git fetch origin main
-            git checkout main
-            git pull --ff-only origin main
+            git fetch origin "$DEPLOY_BRANCH"
+            git checkout "$DEPLOY_BRANCH"
+            git pull --ff-only origin "$DEPLOY_BRANCH"
 
             composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
 
-            if [ -f package-lock.json ]; then
-              npm ci --no-audit --no-fund
-            else
-              npm install --no-audit --no-fund
-            fi
-            npm run build
+            mkdir -p storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs bootstrap/cache
+            php artisan storage:link || true
 
             php artisan migrate --force
             php artisan optimize:clear
             php artisan optimize
             php artisan queue:restart || true
+
+            php artisan up
+
+            if [ -n "${APP_HEALTHCHECK_URL:-}" ]; then
+              curl -fsS --retry 3 --retry-delay 2 "$APP_HEALTHCHECK_URL" >/dev/null
+              echo "Healthcheck passed: $APP_HEALTHCHECK_URL"
+            fi
