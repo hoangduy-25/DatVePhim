@@ -13,6 +13,7 @@ use App\Models\Room;
 use App\Models\Seat;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\View\View;
 
@@ -172,7 +173,7 @@ class SeatController extends Controller
     }
 
     /**
-     * @param  \Illuminate\Support\Collection<int, Seat>  $seats
+     * @param  Collection<int, Seat>  $seats
      * @return array<int, array{0: Seat, 1: Seat}>|null
      */
     private function validateAndGroupAdjacentPairs($seats): ?array

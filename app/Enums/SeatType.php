@@ -18,6 +18,7 @@ enum SeatType: string
             self::Aisle => 'Lối đi',
         };
     }
+
     /**
      * @return array<int, self>
      */

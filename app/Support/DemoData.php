@@ -457,7 +457,7 @@ class DemoData
             $cols = $row === 'H' ? 6 : 12;
             $rowSeats = [];
             for ($c = 1; $c <= $cols; $c++) {
-                $code = $row . $c;
+                $code = $row.$c;
                 $type = 'standard';
                 if (in_array($row, ['D', 'E', 'F', 'G'], true)) {
                     $type = 'vip';

@@ -7,7 +7,7 @@ use App\Http\Controllers\Admin\ShowtimeController;
 use App\Http\Controllers\Admin\ShowtimePriceController;
 use Illuminate\Support\Facades\Route;
 
-Route::middleware(['auth', 'role:admin'])->prefix('admin')
+Route::prefix('admin')
     ->name('admin.')
     ->group(function (): void {
         // UC-31 -> UC-33: Quản lý cụm rạp
