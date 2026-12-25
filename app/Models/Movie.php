@@ -3,7 +3,9 @@
 namespace App\Models;
 
 use App\Enums\AgeRating;
+use App\Enums\BookingStatus;
 use App\Enums\MovieStatus;
+use App\Enums\ShowtimeStatus;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
@@ -43,6 +45,15 @@ class Movie extends Model
     public function showtimes(): HasMany
     {
         return $this->hasMany(Showtime::class);
+    }
+
+    public function hasFuturePaidShowtimes(): bool
+    {
+        return $this->showtimes()
+            ->where('start_time', '>', now())
+            ->where('status', ShowtimeStatus::Scheduled->value)
+            ->whereHas('bookings', fn ($query) => $query->where('status', BookingStatus::Paid->value))
+            ->exists();
     }
 
     public function reviews(): HasMany

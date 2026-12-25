@@ -2,8 +2,9 @@
 
 use Illuminate\Support\Facades\Route;
 
-Route::get('/', function () {
-    return view('welcome');
-});
-    
-require __DIR__ . '/modules/admin_catalog.php';
+require __DIR__.'/modules/auth.php';
+require __DIR__.'/modules/booking.php';
+require __DIR__.'/modules/admin_catalog.php';
+
+
+
